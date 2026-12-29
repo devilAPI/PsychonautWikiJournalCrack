@@ -12,18 +12,20 @@ on:
 permissions:
   contents: write
 
-# Build at most once per commit: pushing a tag supersedes the runs for the
-# same commit on main instead of double-building.
+# Build at most once per commit: pushing a tag supersedes the run for the
+# same commit on main instead of double-building. Best-effort builds with the
+# official Apple toolchain live in build-macos.yml, so runner crunches there
+# can never mark these release runs as failed.
 concurrency:
   group: ${{ github.workflow }}-${{ github.sha }}
   cancel-in-progress: true
 
 jobs:
-  # Primary build. Linux runners are reliably available, and ld64.lld links
-  # the arm64 dylib against a theos iPhoneOS SDK with an ad-hoc code
-  # signature, so no Apple toolchain is required.
-  build-linux:
-    name: Build and package (ubuntu)
+  # Primary build and release publisher. Linux runners are reliably
+  # available, and ld64.lld links the arm64 dylib against a theos iPhoneOS
+  # SDK with an ad-hoc code signature, so no Apple toolchain is required.
+  build:
+    name: Build and package
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -37,7 +39,6 @@ jobs:
           curl -fsSL -o /usr/local/bin/ldid \
             https://github.com/ProcursusTeam/ldid/releases/latest/download/ldid_linux_x86_64
           chmod +x /usr/local/bin/ldid
-          ldid 2>&1 | head -1
 
       - name: Restore iPhoneOS SDK
         id: sdk-cache
@@ -60,7 +61,6 @@ jobs:
       - name: Inspect artifact
         run: |
           file build/PsychonautWikiJournalCrack.dylib
-          otool -D build/PsychonautWikiJournalCrack.dylib 2>/dev/null || true
           python3 - <<'PY'
           import struct
 
@@ -114,10 +114,5 @@ jobs:
           else
             gh release create "$GITHUB_REF_NAME" dist/* \
               --title "PsychonautWikiJournalCrack $GITHUB_REF_NAME" \
-              --generate-notes || \
-              gh release upload "$GITHUB_REF_NAME" dist/* --clobber
+              --generate-notes
           fi
-
-  # Best-effort builds with the official Apple toolchain live in
-  # .github/workflows/build-macos.yml so runner crunches can never mark
-  # these release runs as failed.

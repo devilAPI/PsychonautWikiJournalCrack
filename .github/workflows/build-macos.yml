@@ -1,21 +1,18 @@
 name: Build (macOS cross-check)
 
-# Best-effort builds with the official Apple toolchain. This is a separate
-# workflow on purpose: GitHub's hosted macOS pools are frequently saturated
-# ("not acquired by Runner of type hosted"), and keeping it apart means those
-# runner crunches can never mark the release build workflow as failed.
+# Best-effort builds with the official Apple toolchain, to catch
+# Darwin-path breakage in build.sh. This is a separate workflow on purpose:
+# GitHub's hosted macOS pools are frequently saturated ("not acquired by
+# Runner of type hosted"), and keeping it apart means those runner crunches
+# can never mark the release build workflow as failed. Runs on tags and on
+# demand only, and never touches releases — the published artifacts come
+# from the tested Linux build.
 
 on:
   push:
-    branches:
-      - main
     tags:
       - "v*"
-  pull_request:
   workflow_dispatch:
-
-permissions:
-  contents: write
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.sha }}
@@ -23,12 +20,8 @@ concurrency:
 
 jobs:
   build:
-    name: Build and package (${{ matrix.os }})
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [macos-26, macos-15]
-    runs-on: ${{ matrix.os }}
+    name: Build and package (macos-26)
+    runs-on: macos-26
     timeout-minutes: 60
     steps:
       - name: Check out source
@@ -62,20 +55,6 @@ jobs:
       - name: Upload packaged artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: PsychonautWikiJournalCrack-${{ matrix.os }}-${{ github.sha }}
+          name: PsychonautWikiJournalCrack-macos-${{ github.sha }}
           path: dist/*
           if-no-files-found: error
-
-      - name: Publish release
-        if: startsWith(github.ref, 'refs/tags/v')
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
-            gh release upload "$GITHUB_REF_NAME" dist/* --clobber
-          else
-            gh release create "$GITHUB_REF_NAME" dist/* \
-              --title "PsychonautWikiJournalCrack $GITHUB_REF_NAME" \
-              --generate-notes || \
-              gh release upload "$GITHUB_REF_NAME" dist/* --clobber
-          fi
