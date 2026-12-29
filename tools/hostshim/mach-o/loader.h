@@ -8,6 +8,7 @@
 
 #define MH_MAGIC_64 0xFEEDFACFu
 #define MH_EXECUTE 0x2u
+#define MH_DYLIB 0x6u
 #define LC_SEGMENT_64 0x19u
 #define CPU_TYPE_ARM64 0x0100000Cu
 

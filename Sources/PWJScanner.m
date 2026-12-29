@@ -200,8 +200,10 @@ static bool PWJFindSection(uintptr_t base, const char *segmentName, const char *
     if (header == NULL || header->magic != MH_MAGIC_64 || header->cputype != CPU_TYPE_ARM64) {
         return false;
     }
-    if (header->filetype != MH_EXECUTE) {
-        // Only the guest app executable matches; never frameworks or dylibs.
+    if (header->filetype != MH_EXECUTE && header->filetype != MH_DYLIB) {
+        // LiveContainer re-signs/patches the guest binary, so both executable
+        // and dylib types are accepted; the signature match itself is the
+        // identity check.
         return false;
     }
 

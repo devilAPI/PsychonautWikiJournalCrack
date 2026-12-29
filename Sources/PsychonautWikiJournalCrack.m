@@ -62,7 +62,7 @@ typedef struct {
 #define PWJ_FIXED_REQUIRED_TEXT_SIZE (PWJ_FIXED_ERROR_RESULT_OFFSET + 4u)
 
 #define PWJ_KNOWN_BUNDLE_ID @"isaak.PsychonautWiki-Journal"
-#define PWJ_VERSION_STRING "1.3.0"
+#define PWJ_VERSION_STRING "1.3.1"
 
 #define PWJ_BREAKPOINT_LOOKUP 0
 #define PWJ_BREAKPOINT_IS_ACTIVE 1
@@ -535,7 +535,9 @@ static void PWJApplyBreakpointsToAllThreads(void) {
 }
 
 // Fixed-offset fallback for Journal 18.2: validates the exact opcodes before
-// trusting the hardcoded sites.
+// trusting the hardcoded sites. The Mach-O filetype is intentionally not
+// checked here: LiveContainer re-signs/patches the guest and the opcodes are
+// the real identity check.
 static bool PWJValidateFixedOffsets(uintptr_t base, PWJPremiumSites *outSites) {
     if (base == 0) {
         return false;
@@ -543,7 +545,7 @@ static bool PWJValidateFixedOffsets(uintptr_t base, PWJPremiumSites *outSites) {
 
     const struct mach_header_64 *header = (const struct mach_header_64 *)base;
     if (header->magic != MH_MAGIC_64 || header->cputype != CPU_TYPE_ARM64 ||
-        header->filetype != MH_EXECUTE) {
+        (header->filetype != MH_EXECUTE && header->filetype != MH_DYLIB)) {
         return false;
     }
 
@@ -589,8 +591,11 @@ static bool PWJValidateFixedOffsets(uintptr_t base, PWJPremiumSites *outSites) {
 }
 
 // Cheap pre-filter so the (few milliseconds) signature scan only runs on
-// candidate app executables, never on frameworks or unrelated dylibs.
-static bool PWJIsExecutableImage(uintptr_t base) {
+// candidate app images. LiveContainer is known to re-sign/patch the guest
+// binary, so the Mach-O filetype is NOT a reliable filter — both executable
+// and dylib types are accepted; the opcode/scanner validation below is the
+// real identity check.
+static bool PWJIsAppLikeImage(uintptr_t base) {
     if (base == 0) {
         return false;
     }
@@ -598,7 +603,7 @@ static bool PWJIsExecutableImage(uintptr_t base) {
     if (header->magic != MH_MAGIC_64 || header->cputype != CPU_TYPE_ARM64) {
         return false;
     }
-    return header->filetype == MH_EXECUTE;
+    return header->filetype == MH_EXECUTE || header->filetype == MH_DYLIB;
 }
 
 // Locates the premium flow in an image. The opcode-validated fixed offsets
@@ -626,7 +631,7 @@ static const char *PWJImageNameForBase(uintptr_t base) {
 }
 
 static void PWJTryActivate(uintptr_t base) {
-    if (base == 0 || !PWJIsExecutableImage(base)) {
+    if (base == 0 || !PWJIsAppLikeImage(base)) {
         return;
     }
 
@@ -675,7 +680,7 @@ static void PWJScanAndActivate(void) {
     bool firstPass = !__atomic_exchange_n(&PWJLoggedFirstScan, true, __ATOMIC_ACQ_REL);
     for (uint32_t index = 0; index < imageCount; index++) {
         uintptr_t base = (uintptr_t)_dyld_get_image_header(index);
-        if (!PWJIsExecutableImage(base)) {
+        if (!PWJIsAppLikeImage(base)) {
             continue;
         }
         PWJTryActivate(base);
@@ -710,9 +715,10 @@ static uintptr_t PWJFollowVeneers(uintptr_t address) {
 
 // Recovers the guest image base from the Objective-C runtime: RevenueCat
 // classes register globally even when the guest binary is not exposed in the
-// dyld image list (newer LiveContainer maps the guest itself). Any method IMP
-// points into the guest's __TEXT, from which the Mach-O header is found by
-// walking pages downward and validating the premium flow.
+// dyld image list (LiveContainer maps the guest itself). Any method IMP
+// points into the guest's __TEXT, and the containing VM region STARTS at the
+// image's Mach-O header — so a single mach_vm_region query replaces walking,
+// and no unmapped page is ever touched.
 static uintptr_t PWJRecoverBaseFromObjC(void) {
     static const struct { const char *className; const char *selectorName; } anchors[] = {
         {"RCEntitlementInfos", "objectForKeyedSubscript:"},
@@ -720,6 +726,8 @@ static uintptr_t PWJRecoverBaseFromObjC(void) {
         {"RCEntitlementInfo", "isActiveInCurrentEnvironment"},
         {"RCCustomerInfo", "activeSubscriptions"},
     };
+
+    static volatile bool PWJLoggedRecoveryMiss = false;
 
     for (size_t anchor = 0; anchor < sizeof(anchors) / sizeof(anchors[0]); anchor++) {
         Class cls = objc_getClass(anchors[anchor].className);
@@ -736,24 +744,60 @@ static uintptr_t PWJRecoverBaseFromObjC(void) {
         }
 
         uintptr_t address = PWJFollowVeneers((uintptr_t)imp);
-        // Walk downward in 4 KB steps; the header sits at the start of the
-        // same contiguous __TEXT mapping, so no unmapped page is touched.
-        uintptr_t page = address & ~0xFFFull;
-        for (int step = 0; step < 16384; step++) {
-            if (page < 0x4000) {
-                break;
-            }
-            uint32_t magic = *(const volatile uint32_t *)page;
-            if (magic == MH_MAGIC_64 && PWJIsExecutableImage(page)) {
-                PWJPremiumSites recovered;
-                const char *how = PWJLocateSites(page, &recovered);
-                if (how != NULL) {
-                    __atomic_store_n(&PWJRecoveredFromObjC, true, __ATOMIC_RELEASE);
-                    return page;
-                }
-            }
-            page -= 0x1000;
+
+        vm_address_t regionAddress = (vm_address_t)address;
+        vm_size_t regionSize = 0;
+        vm_region_basic_info_data_64_t regionInfo;
+        mach_msg_type_number_t infoCount = VM_REGION_BASIC_INFO_COUNT_64;
+        mach_port_t objectName = MACH_PORT_NULL;
+        kern_return_t regionResult = vm_region_64(mach_task_self(),
+            &regionAddress,
+            &regionSize,
+            VM_REGION_BASIC_INFO_64,
+            (vm_region_info_t)&regionInfo,
+            &infoCount,
+            &objectName);
+        if (regionResult != KERN_SUCCESS) {
+            continue;
         }
+        if (objectName != MACH_PORT_NULL) {
+            mach_port_deallocate(mach_task_self(), objectName);
+        }
+
+        // The region containing the IMP starts at the image's Mach-O header.
+        uintptr_t candidate = (uintptr_t)regionAddress;
+        if (!PWJIsAppLikeImage(candidate)) {
+            continue;
+        }
+
+        PWJPremiumSites recovered;
+        const char *how = PWJLocateSites(candidate, &recovered);
+        if (how != NULL) {
+            __atomic_store_n(&PWJRecoveredFromObjC, true, __ATOMIC_RELEASE);
+            return candidate;
+        }
+
+        if (!__atomic_exchange_n(&PWJLoggedRecoveryMiss, true, __ATOMIC_ACQ_REL)) {
+            const struct mach_header_64 *candidateHeader = (const struct mach_header_64 *)candidate;
+            const volatile uint32_t *words = (const volatile uint32_t *)candidate;
+            PWJLog(@"[PsychonautWikiJournalCrack] Found a Mach-O image via RevenueCat metadata at 0x%lx "
+                   @"(filetype=%u, image=%s) but the premium flow did not match: "
+                   @"opcodes lookup=%08x isActive=%08x errCont=%08x errResult=%08x "
+                   @"(expected lookup=%08x isActive=%08x errCont=%08x errResult=%08x). "
+                   @"This app build is not supported yet.",
+                   (unsigned long)candidate,
+                   candidateHeader->filetype,
+                   PWJImageNameForBase(candidate) != NULL ? PWJImageNameForBase(candidate) : "unknown",
+                   words[PWJ_FIXED_LOOKUP_OFFSET / 4],
+                   words[PWJ_FIXED_IS_ACTIVE_OFFSET / 4],
+                   words[PWJ_FIXED_ERROR_CONT_OFFSET / 4],
+                   words[PWJ_FIXED_ERROR_RESULT_OFFSET / 4],
+                   PWJ_FIXED_LOOKUP_OPCODE,
+                   PWJ_FIXED_IS_ACTIVE_OPCODE,
+                   PWJ_FIXED_ERROR_CONT_OPCODE,
+                   PWJ_FIXED_ERROR_RESULT_OPCODE);
+        }
+        return 0;
     }
     return 0;
 }
