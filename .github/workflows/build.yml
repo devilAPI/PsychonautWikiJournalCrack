@@ -22,9 +22,11 @@ jobs:
   build:
     name: Build and package
     # arm64 runners queue much faster than macos-15-intel and compile the
-    # arm64 iOS target natively.
+    # arm64 iOS target natively. The generous timeout absorbs GitHub macOS
+    # capacity crunches: the build itself takes well under a minute, but
+    # queue waits can be long.
     runs-on: macos-15
-    timeout-minutes: 15
+    timeout-minutes: 60
     steps:
       - name: Check out source
         uses: actions/checkout@v4
