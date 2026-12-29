@@ -12,20 +12,24 @@ on:
 permissions:
   contents: write
 
-# Build at most once per commit: pushing a tag supersedes the run for the
-# same commit on main instead of building and packaging everything twice.
+# Build at most once per commit per runner pool: pushing a tag supersedes the
+# runs for the same commit on main instead of double-building. The two matrix
+# legs of one run are unaffected (concurrency applies per run).
 concurrency:
   group: ${{ github.workflow }}-${{ github.sha }}
   cancel-in-progress: true
 
 jobs:
   build:
-    name: Build and package
-    # arm64 runners queue much faster than macos-15-intel and compile the
-    # arm64 iOS target natively. The generous timeout absorbs GitHub macOS
-    # capacity crunches: the build itself takes well under a minute, but
-    # queue waits can be long.
-    runs-on: macos-15
+    name: Build and package (${{ matrix.os }})
+    # Race both hosted macOS pools: whichever has capacity picks the job up
+    # immediately, hedging against queue crunches on either pool. Both legs
+    # produce the same arm64 dylib and publish idempotently.
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-15-intel]
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     steps:
       - name: Check out source
@@ -59,7 +63,7 @@ jobs:
       - name: Upload packaged artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: PsychonautWikiJournalCrack-${{ github.sha }}
+          name: PsychonautWikiJournalCrack-${{ matrix.os }}-${{ github.sha }}
           path: dist/*
           if-no-files-found: error
 
@@ -71,5 +75,10 @@ jobs:
           if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
             gh release upload "$GITHUB_REF_NAME" dist/* --clobber
           else
-            gh release create "$GITHUB_REF_NAME" dist/* --title "PsychonautWikiJournalCrack $GITHUB_REF_NAME" --generate-notes
+            # If the other matrix leg created the release first, fall back to
+            # uploading the (identical) artifacts.
+            gh release create "$GITHUB_REF_NAME" dist/* \
+              --title "PsychonautWikiJournalCrack $GITHUB_REF_NAME" \
+              --generate-notes || \
+              gh release upload "$GITHUB_REF_NAME" dist/* --clobber
           fi
