@@ -62,7 +62,7 @@ typedef struct {
 #define PWJ_FIXED_REQUIRED_TEXT_SIZE (PWJ_FIXED_ERROR_RESULT_OFFSET + 4u)
 
 #define PWJ_KNOWN_BUNDLE_ID @"isaak.PsychonautWiki-Journal"
-#define PWJ_VERSION_STRING "1.2.3"
+#define PWJ_VERSION_STRING "1.3.0"
 
 #define PWJ_BREAKPOINT_LOOKUP 0
 #define PWJ_BREAKPOINT_IS_ACTIVE 1
@@ -80,6 +80,7 @@ static volatile bool PWJLoggedObjCHooks = false;
 static volatile bool PWJLoggedMissingJournal = false;
 static volatile bool PWJLoggedFirstScan = false;
 static volatile bool PWJLoggedArming = false;
+static volatile bool PWJRecoveredFromObjC = false;
 static volatile unsigned int PWJLookupTrapCount = 0;
 static volatile unsigned int PWJIsActiveTrapCount = 0;
 static volatile unsigned int PWJErrorBypassCount = 0;
@@ -689,6 +690,74 @@ static void PWJScanAndActivate(void) {
     }
 }
 
+// Follows unconditional branch veneers (linker branch islands) to the real
+// function entry. Reads only mapped __TEXT words; stops after a few hops.
+static int32_t PWJSignExtendBranch(uint32_t imm26) {
+    uint32_t shift = 32 - 26;
+    return ((int32_t)(imm26 << shift) >> shift) * 4;
+}
+
+static uintptr_t PWJFollowVeneers(uintptr_t address) {
+    for (int hop = 0; hop < 3; hop++) {
+        uint32_t instruction = *(const volatile uint32_t *)address;
+        if ((instruction & 0x7C000000u) != 0x14000000u) {
+            break; // not an unconditional B
+        }
+        address += (uintptr_t)PWJSignExtendBranch(instruction & 0x03FFFFFFu);
+    }
+    return address;
+}
+
+// Recovers the guest image base from the Objective-C runtime: RevenueCat
+// classes register globally even when the guest binary is not exposed in the
+// dyld image list (newer LiveContainer maps the guest itself). Any method IMP
+// points into the guest's __TEXT, from which the Mach-O header is found by
+// walking pages downward and validating the premium flow.
+static uintptr_t PWJRecoverBaseFromObjC(void) {
+    static const struct { const char *className; const char *selectorName; } anchors[] = {
+        {"RCEntitlementInfos", "objectForKeyedSubscript:"},
+        {"RCEntitlementInfo", "isActive"},
+        {"RCEntitlementInfo", "isActiveInCurrentEnvironment"},
+        {"RCCustomerInfo", "activeSubscriptions"},
+    };
+
+    for (size_t anchor = 0; anchor < sizeof(anchors) / sizeof(anchors[0]); anchor++) {
+        Class cls = objc_getClass(anchors[anchor].className);
+        if (cls == Nil) {
+            continue;
+        }
+        Method method = class_getInstanceMethod(cls, sel_registerName(anchors[anchor].selectorName));
+        if (method == NULL) {
+            continue;
+        }
+        IMP imp = method_getImplementation(method);
+        if (imp == NULL) {
+            continue;
+        }
+
+        uintptr_t address = PWJFollowVeneers((uintptr_t)imp);
+        // Walk downward in 4 KB steps; the header sits at the start of the
+        // same contiguous __TEXT mapping, so no unmapped page is touched.
+        uintptr_t page = address & ~0xFFFull;
+        for (int step = 0; step < 16384; step++) {
+            if (page < 0x4000) {
+                break;
+            }
+            uint32_t magic = *(const volatile uint32_t *)page;
+            if (magic == MH_MAGIC_64 && PWJIsExecutableImage(page)) {
+                PWJPremiumSites recovered;
+                const char *how = PWJLocateSites(page, &recovered);
+                if (how != NULL) {
+                    __atomic_store_n(&PWJRecoveredFromObjC, true, __ATOMIC_RELEASE);
+                    return page;
+                }
+            }
+            page -= 0x1000;
+        }
+    }
+    return 0;
+}
+
 static void PWJImageAddedCallback(const struct mach_header *header, intptr_t slide) {
     (void)slide;
     if (PWJExceptionPort == MACH_PORT_NULL || PWJLoadBase() != 0) {
@@ -715,6 +784,19 @@ static void *PWJWatcherThread(void *argument) {
         if (base == 0) {
             PWJScanAndActivate();
             base = PWJLoadBase();
+            if (base == 0) {
+                // The guest may not be exposed in the dyld image list (newer
+                // LiveContainer maps it directly); recover it through the
+                // globally registered RevenueCat classes instead.
+                base = PWJRecoverBaseFromObjC();
+                if (base != 0) {
+                    PWJTryActivate(base);
+                    base = PWJLoadBase();
+                    if (base != 0) {
+                        PWJLog(@"[PsychonautWikiJournalCrack] Guest base recovered from RevenueCat ObjC metadata (image not in dyld list)");
+                    }
+                }
+            }
             if (base == 0) {
                 missingScans++;
                 if (missingScans == 5000 &&
@@ -828,6 +910,19 @@ __attribute__((constructor)) static void PsychonautWikiJournalCrackInitialize(vo
     // dlopen, so scan every loaded image for the premium flow signature.
     PWJScanAndActivate();
     uintptr_t base = PWJLoadBase();
+    if (base == 0) {
+        // Newer LiveContainer versions map the guest binary without exposing
+        // it in the dyld image list; recover the base from the RevenueCat
+        // Objective-C metadata instead.
+        base = PWJRecoverBaseFromObjC();
+        if (base != 0) {
+            PWJTryActivate(base);
+            base = PWJLoadBase();
+            if (base != 0) {
+                PWJLog(@"[PsychonautWikiJournalCrack] Guest base recovered from RevenueCat ObjC metadata (image not in dyld list)");
+            }
+        }
+    }
     if (base != 0) {
         PWJRefreshRuntimeHooks();
         // The current thread is the guest's loading/main thread in both
