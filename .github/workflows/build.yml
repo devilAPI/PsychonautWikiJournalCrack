@@ -22,13 +22,15 @@ concurrency:
 jobs:
   build:
     name: Build and package (${{ matrix.os }})
-    # Race both hosted macOS pools: whichever has capacity picks the job up
-    # immediately, hedging against queue crunches on either pool. Both legs
-    # produce the same arm64 dylib and publish idempotently.
+    # Race the current-generation arm64 pools: whichever has capacity picks
+    # the job up immediately, hedging against queue crunches on either pool.
+    # (macos-15-intel is being replaced by macos-26-intel and is the most
+    # congested pool, so it is not used.) Both legs produce the same arm64
+    # dylib and publish idempotently.
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-15, macos-15-intel]
+        os: [macos-26, macos-15]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     steps:
