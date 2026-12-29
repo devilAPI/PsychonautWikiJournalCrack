@@ -15,7 +15,7 @@ if [ "$(uname -s)" = "Darwin" ] && command -v xcrun >/dev/null 2>&1; then
   xcrun --sdk iphoneos clang \
     -arch arm64 \
     -miphoneos-version-min="$MIN_IOS" \
-    -O2 -fblocks -fPIC -fno-objc-arc \
+    -O2 -fblocks -fPIC -fno-objc-arc -fno-stack-protector \
     -I"$SOURCES" \
     -dynamiclib \
     -install_name "@executable_path/$OUTPUT_NAME" \
@@ -38,7 +38,7 @@ else
   OBJECTS=""
   for SOURCE in "$SOURCES"/*.m; do
     OBJECT="$WORK/$(basename "$SOURCE" .m).o"
-    clang --target="arm64-apple-ios${MIN_IOS}" -O2 -fblocks -fPIC -fno-objc-arc \
+    clang --target="arm64-apple-ios${MIN_IOS}" -O2 -fblocks -fPIC -fno-objc-arc -fno-stack-protector \
       -I"$SOURCES" -isysroot "$SDK" -c "$SOURCE" -o "$OBJECT"
     OBJECTS="$OBJECTS $OBJECT"
   done
