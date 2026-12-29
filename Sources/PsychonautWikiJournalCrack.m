@@ -20,6 +20,8 @@
 #import <stdlib.h>
 #import <string.h>
 
+#import "PWJScanner.h"
+
 #pragma pack(push, 4)
 typedef struct {
     mach_msg_header_t Head;
@@ -42,16 +44,22 @@ typedef struct {
 #define PWJ_EXCEPTION_RAISE_ID 2401
 #define PWJ_DEBUG_BREAKPOINT_CTRL 0x1e5u
 
-// PsychonautWiki Journal 18.2 (arm64) offsets from the main executable base.
-#define PWJ_OFFSET_ENTITLEMENT_LOOKUP 0xabfa3cu
-#define PWJ_OFFSET_ENTITLEMENT_IS_ACTIVE 0xabfa20u
-#define PWJ_OFFSET_PREMIUM_ERROR_CONTINUATION 0x134c98u
-#define PWJ_OFFSET_PREMIUM_ERROR_RESULT 0x134cb8u
-#define PWJ_ENTITLEMENT_LOOKUP_OPCODE 0xa9be4ff4u
-#define PWJ_ENTITLEMENT_IS_ACTIVE_OPCODE 0x17fff6cau
-#define PWJ_PREMIUM_ERROR_CONTINUATION_OPCODE 0xb24403bdu
-#define PWJ_PREMIUM_ERROR_RESULT_OPCODE 0x52800060u
-#define PWJ_REQUIRED_TEXT_SIZE (PWJ_OFFSET_PREMIUM_ERROR_RESULT + 4u)
+// Fallback offsets for PsychonautWiki Journal 18.2 (arm64), used only when
+// the signature scanner cannot find the premium flow in a matching image.
+#define PWJ_FIXED_LOOKUP_OFFSET 0xabfa3cu
+#define PWJ_FIXED_IS_ACTIVE_OFFSET 0xabfa20u
+#define PWJ_FIXED_ERROR_CONT_OFFSET 0x134c98u
+#define PWJ_FIXED_ERROR_RESULT_OFFSET 0x134cb8u
+#define PWJ_FIXED_LOOKUP_OPCODE 0xa9be4ff4u
+#define PWJ_FIXED_IS_ACTIVE_OPCODE 0x17fff6cau
+#define PWJ_FIXED_ERROR_CONT_OPCODE 0xb24403bdu
+#define PWJ_FIXED_ERROR_RESULT_OPCODE 0x52800060u
+#define PWJ_FIXED_HAS_PREMIUM_VALUE 1u
+#define PWJ_FIXED_DOES_NOT_HAVE_VALUE 2u
+#define PWJ_FIXED_ERROR_VALUE 3u
+#define PWJ_FIXED_REQUIRED_TEXT_SIZE (PWJ_FIXED_ERROR_RESULT_OFFSET + 4u)
+
+#define PWJ_KNOWN_BUNDLE_ID @"isaak.PsychonautWiki-Journal"
 
 #define PWJ_BREAKPOINT_LOOKUP 0
 #define PWJ_BREAKPOINT_IS_ACTIVE 1
@@ -60,11 +68,12 @@ typedef struct {
 
 static mach_port_t PWJExceptionPort = MACH_PORT_NULL;
 static volatile uintptr_t PWJMainBase = 0;
+static PWJPremiumSites PWJSites;
+static volatile bool PWJSitesValid = false;
 static uintptr_t PWJFakeEntitlementBits = 0;
 static volatile bool PWJServiceStarted = false;
 
 static volatile bool PWJLoggedObjCHooks = false;
-static volatile bool PWJLoggedActivation = false;
 static volatile bool PWJLoggedMissingJournal = false;
 static volatile unsigned int PWJLookupTrapCount = 0;
 static volatile unsigned int PWJIsActiveTrapCount = 0;
@@ -307,40 +316,49 @@ static void *PWJExceptionHandlerThread(void *argument) {
                 uintptr_t base = PWJLoadBase();
                 uint64_t pc = state.__pc;
 
-                if (base != 0 && pc == (uint64_t)(base + PWJ_OFFSET_ENTITLEMENT_LOOKUP)) {
-                    id fake = PWJLoadFakeEntitlement();
-                    if (fake != nil) {
-                        fake = [fake retain];
-                    }
-                    state.__x[0] = (uint64_t)(uintptr_t)fake;
-                    state.__pc = state.__lr;
-                    if (thread_set_state(thread, ARM_THREAD_STATE64, (thread_state_t)&state, ARM_THREAD_STATE64_COUNT) == KERN_SUCCESS) {
-                        __atomic_fetch_add(&PWJLookupTrapCount, 1u, __ATOMIC_RELAXED);
-                        replyCode = KERN_SUCCESS;
-                    }
-                } else if (base != 0 && pc == (uint64_t)(base + PWJ_OFFSET_ENTITLEMENT_IS_ACTIVE)) {
-                    state.__x[0] = 1;
-                    state.__pc = state.__lr;
-                    if (thread_set_state(thread, ARM_THREAD_STATE64, (thread_state_t)&state, ARM_THREAD_STATE64_COUNT) == KERN_SUCCESS) {
-                        __atomic_fetch_add(&PWJIsActiveTrapCount, 1u, __ATOMIC_RELAXED);
-                        replyCode = KERN_SUCCESS;
-                    }
-                } else if (base != 0 && pc == (uint64_t)(base + PWJ_OFFSET_PREMIUM_ERROR_CONTINUATION)) {
-                    // Store.loadPremiumState's error continuation would set
-                    // PremiumState.error (3). Resume the caller with
-                    // PremiumState.hasPremium (1) instead so RevenueCat
-                    // configuration/StoreKit failures in LiveContainer cannot
-                    // block the unlocked premium state.
-                    uint64_t asyncContext = state.__x[22];
-                    if (asyncContext != 0 && (asyncContext & 7u) == 0) {
-                        uint64_t resumeFunction = *(volatile uint64_t *)(asyncContext + 8);
-                        if (resumeFunction != 0) {
-                            state.__x[0] = 1;
-                            state.__x[1] = resumeFunction;
-                            state.__pc = resumeFunction;
-                            if (thread_set_state(thread, ARM_THREAD_STATE64, (thread_state_t)&state, ARM_THREAD_STATE64_COUNT) == KERN_SUCCESS) {
-                                __atomic_fetch_add(&PWJErrorBypassCount, 1u, __ATOMIC_RELAXED);
-                                replyCode = KERN_SUCCESS;
+                if (base != 0 && __atomic_load_n(&PWJSitesValid, __ATOMIC_ACQUIRE)) {
+                    PWJPremiumSites sites = PWJSites;
+                    uint64_t lookupSite = base + sites.lookupOffset;
+                    uint64_t isActiveSite = base + sites.isActiveOffset;
+                    uint64_t errorContSite = base + sites.errorContOffset;
+
+                    if (pc == lookupSite) {
+                        id fake = PWJLoadFakeEntitlement();
+                        if (fake != nil) {
+                            fake = [fake retain];
+                        }
+                        state.__x[0] = (uint64_t)(uintptr_t)fake;
+                        state.__pc = state.__lr;
+                        if (thread_set_state(thread, ARM_THREAD_STATE64, (thread_state_t)&state, ARM_THREAD_STATE64_COUNT) == KERN_SUCCESS) {
+                            __atomic_fetch_add(&PWJLookupTrapCount, 1u, __ATOMIC_RELAXED);
+                            replyCode = KERN_SUCCESS;
+                        }
+                    } else if (pc == isActiveSite) {
+                        state.__x[0] = 1;
+                        state.__pc = state.__lr;
+                        if (thread_set_state(thread, ARM_THREAD_STATE64, (thread_state_t)&state, ARM_THREAD_STATE64_COUNT) == KERN_SUCCESS) {
+                            __atomic_fetch_add(&PWJIsActiveTrapCount, 1u, __ATOMIC_RELAXED);
+                            replyCode = KERN_SUCCESS;
+                        }
+                    } else if (pc == errorContSite) {
+                        // Store.loadPremiumState's throwing resume entry would
+                        // return PremiumState.error. Resume the caller with
+                        // PremiumState.hasPremium instead so RevenueCat
+                        // configuration/StoreKit failures in LiveContainer
+                        // cannot block the unlocked premium state. The raw
+                        // enum value is derived from the success path at
+                        // scan time, so enum reordering stays safe.
+                        uint64_t asyncContext = state.__x[22];
+                        if (asyncContext != 0 && (asyncContext & 7u) == 0) {
+                            uint64_t resumeFunction = *(volatile uint64_t *)(asyncContext + 8);
+                            if (resumeFunction != 0) {
+                                state.__x[0] = sites.hasPremiumValue;
+                                state.__x[1] = resumeFunction;
+                                state.__pc = resumeFunction;
+                                if (thread_set_state(thread, ARM_THREAD_STATE64, (thread_state_t)&state, ARM_THREAD_STATE64_COUNT) == KERN_SUCCESS) {
+                                    __atomic_fetch_add(&PWJErrorBypassCount, 1u, __ATOMIC_RELAXED);
+                                    replyCode = KERN_SUCCESS;
+                                }
                             }
                         }
                     }
@@ -361,7 +379,7 @@ static void *PWJExceptionHandlerThread(void *argument) {
 
 static void PWJApplyBreakpointsToThreadUnlocked(thread_t thread) {
     uintptr_t base = PWJLoadBase();
-    if (base == 0) {
+    if (base == 0 || !__atomic_load_n(&PWJSitesValid, __ATOMIC_ACQUIRE)) {
         return;
     }
 
@@ -380,10 +398,11 @@ static void PWJApplyBreakpointsToThreadUnlocked(thread_t thread) {
         return;
     }
 
+    PWJPremiumSites sites = PWJSites;
     uint64_t addresses[PWJ_BREAKPOINT_COUNT];
-    addresses[PWJ_BREAKPOINT_LOOKUP] = (uint64_t)(base + PWJ_OFFSET_ENTITLEMENT_LOOKUP);
-    addresses[PWJ_BREAKPOINT_IS_ACTIVE] = (uint64_t)(base + PWJ_OFFSET_ENTITLEMENT_IS_ACTIVE);
-    addresses[PWJ_BREAKPOINT_ERROR_CONTINUATION] = (uint64_t)(base + PWJ_OFFSET_PREMIUM_ERROR_CONTINUATION);
+    addresses[PWJ_BREAKPOINT_LOOKUP] = (uint64_t)(base + sites.lookupOffset);
+    addresses[PWJ_BREAKPOINT_IS_ACTIVE] = (uint64_t)(base + sites.isActiveOffset);
+    addresses[PWJ_BREAKPOINT_ERROR_CONTINUATION] = (uint64_t)(base + sites.errorContOffset);
 
     bool alreadyApplied = true;
     for (size_t index = 0; index < PWJ_BREAKPOINT_COUNT; index++) {
@@ -437,25 +456,26 @@ static void PWJApplyBreakpointsToAllThreads(void) {
     pthread_mutex_unlock(&PWJBreakpointMutex);
 }
 
-static bool PWJValidateBinary(uintptr_t base) {
+// Fixed-offset fallback for Journal 18.2: validates the exact opcodes before
+// trusting the hardcoded sites.
+static bool PWJValidateFixedOffsets(uintptr_t base, PWJPremiumSites *outSites) {
     if (base == 0) {
         return false;
     }
 
-    const struct mach_header *header = (const struct mach_header *)base;
-    if (header->magic != MH_MAGIC_64) {
-        return false;
-    }
-
-    const struct mach_header_64 *header64 = (const struct mach_header_64 *)base;
-    if (header64->cputype != CPU_TYPE_ARM64) {
+    const struct mach_header_64 *header = (const struct mach_header_64 *)base;
+    if (header->magic != MH_MAGIC_64 || header->cputype != CPU_TYPE_ARM64 ||
+        header->filetype != MH_EXECUTE) {
         return false;
     }
 
     uint64_t textFileSize = 0;
-    const struct load_command *command = (const struct load_command *)(header64 + 1);
-    for (uint32_t index = 0; index < header64->ncmds; index++) {
-        if (command->cmdsize < sizeof(struct load_command)) {
+    const uint8_t *commandsEnd = (const uint8_t *)header + sizeof(struct mach_header_64) + header->sizeofcmds;
+    const struct load_command *command = (const struct load_command *)(header + 1);
+    for (uint32_t index = 0; index < header->ncmds; index++) {
+        if ((const uint8_t *)command + sizeof(struct load_command) > commandsEnd ||
+            command->cmdsize < sizeof(struct load_command) ||
+            (const uint8_t *)command + command->cmdsize > commandsEnd) {
             break;
         }
         if (command->cmd == LC_SEGMENT_64) {
@@ -468,51 +488,67 @@ static bool PWJValidateBinary(uintptr_t base) {
         command = (const struct load_command *)((const uint8_t *)command + command->cmdsize);
     }
 
-    if (textFileSize < (uint64_t)PWJ_REQUIRED_TEXT_SIZE) {
+    if (textFileSize < (uint64_t)PWJ_FIXED_REQUIRED_TEXT_SIZE) {
         return false;
     }
 
     const volatile uint32_t *words = (const volatile uint32_t *)base;
-    uint32_t lookupOpcode = words[PWJ_OFFSET_ENTITLEMENT_LOOKUP / 4];
-    uint32_t isActiveOpcode = words[PWJ_OFFSET_ENTITLEMENT_IS_ACTIVE / 4];
-    uint32_t errorContinuationOpcode = words[PWJ_OFFSET_PREMIUM_ERROR_CONTINUATION / 4];
-    uint32_t errorResultOpcode = words[PWJ_OFFSET_PREMIUM_ERROR_RESULT / 4];
-
-    return lookupOpcode == PWJ_ENTITLEMENT_LOOKUP_OPCODE &&
-        isActiveOpcode == PWJ_ENTITLEMENT_IS_ACTIVE_OPCODE &&
-        errorContinuationOpcode == PWJ_PREMIUM_ERROR_CONTINUATION_OPCODE &&
-        errorResultOpcode == PWJ_PREMIUM_ERROR_RESULT_OPCODE;
-}
-
-static uintptr_t PWJFindJournalBase(const char **outName) {
-    uint32_t imageCount = _dyld_image_count();
-    for (uint32_t index = 0; index < imageCount; index++) {
-        const struct mach_header *header = _dyld_get_image_header(index);
-        uintptr_t base = (uintptr_t)header;
-        if (PWJValidateBinary(base)) {
-            if (outName != NULL) {
-                *outName = _dyld_get_image_name(index);
-            }
-            return base;
-        }
+    if (words[PWJ_FIXED_LOOKUP_OFFSET / 4] != PWJ_FIXED_LOOKUP_OPCODE ||
+        words[PWJ_FIXED_IS_ACTIVE_OFFSET / 4] != PWJ_FIXED_IS_ACTIVE_OPCODE ||
+        words[PWJ_FIXED_ERROR_CONT_OFFSET / 4] != PWJ_FIXED_ERROR_CONT_OPCODE ||
+        words[PWJ_FIXED_ERROR_RESULT_OFFSET / 4] != PWJ_FIXED_ERROR_RESULT_OPCODE) {
+        return false;
     }
-    return 0;
+
+    outSites->lookupOffset = PWJ_FIXED_LOOKUP_OFFSET;
+    outSites->isActiveOffset = PWJ_FIXED_IS_ACTIVE_OFFSET;
+    outSites->errorContOffset = PWJ_FIXED_ERROR_CONT_OFFSET;
+    outSites->successContOffset = 0;
+    outSites->hasPremiumValue = PWJ_FIXED_HAS_PREMIUM_VALUE;
+    outSites->doesNotHaveValue = PWJ_FIXED_DOES_NOT_HAVE_VALUE;
+    outSites->errorValue = PWJ_FIXED_ERROR_VALUE;
+    return true;
 }
 
-static const char *PWJImageNameForBase(uintptr_t base) {
-    uint32_t imageCount = _dyld_image_count();
-    for (uint32_t index = 0; index < imageCount; index++) {
-        if ((uintptr_t)_dyld_get_image_header(index) == base) {
-            return _dyld_get_image_name(index);
-        }
+// Cheap pre-filter so the (few milliseconds) signature scan only runs on
+// candidate app executables, never on frameworks or unrelated dylibs.
+static bool PWJIsExecutableImage(uintptr_t base) {
+    if (base == 0) {
+        return false;
+    }
+    const struct mach_header_64 *header = (const struct mach_header_64 *)base;
+    if (header->magic != MH_MAGIC_64 || header->cputype != CPU_TYPE_ARM64) {
+        return false;
+    }
+    return header->filetype == MH_EXECUTE;
+}
+
+// Locates the premium flow in an image: signature scan first, fixed 18.2
+// offsets as fallback. Returns the method used, or NULL when unsupported.
+static const char *PWJLocateSites(uintptr_t base, PWJPremiumSites *outSites) {
+    if (PWJScanImageForPremiumFlow(base, outSites)) {
+        return "signature";
+    }
+    if (PWJValidateFixedOffsets(base, outSites)) {
+        return "fixed 18.2 offsets";
     }
     return NULL;
 }
 
-static void PWJActivateBase(uintptr_t base) {
-    if (base == 0 || !PWJValidateBinary(base)) {
+static void PWJTryActivate(uintptr_t base) {
+    if (base == 0 || !PWJIsExecutableImage(base)) {
         return;
     }
+
+    PWJPremiumSites sites;
+    const char *how = PWJLocateSites(base, &sites);
+    if (how == NULL) {
+        return;
+    }
+
+    // Publish sites before the base; readers acquire the base first.
+    PWJSites = sites;
+    __atomic_store_n(&PWJSitesValid, true, __ATOMIC_RELEASE);
 
     uintptr_t expected = 0;
     if (!__atomic_compare_exchange_n(&PWJMainBase, &expected, base, false,
@@ -525,6 +561,33 @@ static void PWJActivateBase(uintptr_t base) {
         PWJExceptionPort,
         EXCEPTION_DEFAULT,
         ARM_THREAD_STATE64);
+
+    NSLog(@"[PsychonautWikiJournalCrack] Premium flow located via %s at base 0x%lx: "
+          @"lookup=+0x%llx isActive=+0x%llx errorCont=+0x%llx successCont=+0x%llx "
+          @"hasPremium=%u doesNotHave=%u error=%u",
+          how, (unsigned long)base,
+          (unsigned long long)sites.lookupOffset,
+          (unsigned long long)sites.isActiveOffset,
+          (unsigned long long)sites.errorContOffset,
+          (unsigned long long)sites.successContOffset,
+          sites.hasPremiumValue, sites.doesNotHaveValue, sites.errorValue);
+}
+
+// Scans every loaded image for a supported guest app and activates the first
+// match. In LiveContainer the guest binary is an additional dyld image loaded
+// via dlopen, so no assumption about the image index is made.
+static void PWJScanAndActivate(void) {
+    uint32_t imageCount = _dyld_image_count();
+    for (uint32_t index = 0; index < imageCount; index++) {
+        uintptr_t base = (uintptr_t)_dyld_get_image_header(index);
+        if (!PWJIsExecutableImage(base)) {
+            continue;
+        }
+        PWJTryActivate(base);
+        if (PWJLoadBase() != 0) {
+            return;
+        }
+    }
 }
 
 static void PWJImageAddedCallback(const struct mach_header *header, intptr_t slide) {
@@ -533,10 +596,7 @@ static void PWJImageAddedCallback(const struct mach_header *header, intptr_t sli
         return;
     }
     uintptr_t base = (uintptr_t)header;
-    if (!PWJValidateBinary(base)) {
-        return;
-    }
-    PWJActivateBase(base);
+    PWJTryActivate(base);
     if (PWJLoadBase() == base) {
         // Arm the loading thread immediately; the watcher will cover the rest.
         PWJApplyBreakpointsToCurrentThread();
@@ -554,15 +614,13 @@ static void *PWJWatcherThread(void *argument) {
     for (;;) {
         uintptr_t base = PWJLoadBase();
         if (base == 0) {
-            const char *name = NULL;
-            base = PWJFindJournalBase(&name);
-            if (base != 0) {
-                PWJActivateBase(base);
-            } else {
+            PWJScanAndActivate();
+            base = PWJLoadBase();
+            if (base == 0) {
                 missingScans++;
                 if (missingScans == 5000 &&
                     !__atomic_exchange_n(&PWJLoggedMissingJournal, true, __ATOMIC_ACQ_REL)) {
-                    NSLog(@"[PsychonautWikiJournalCrack] Journal 18.2 image not found after %u scans (%u dyld images loaded)",
+                    NSLog(@"[PsychonautWikiJournalCrack] No app with the premium flow signature found after %u scans (%u dyld images loaded)",
                           missingScans, _dyld_image_count());
                 }
                 usleep(1000);
@@ -570,37 +628,27 @@ static void *PWJWatcherThread(void *argument) {
             }
         }
 
-        base = PWJLoadBase();
-        if (base != 0) {
-            if (!__atomic_exchange_n(&PWJLoggedActivation, true, __ATOMIC_ACQ_REL)) {
-                const char *name = PWJImageNameForBase(base);
-                NSLog(@"[PsychonautWikiJournalCrack] Located Journal 18.2 image at 0x%lx (%s)",
-                      (unsigned long)base, name != NULL ? name : "unknown");
-            }
-            PWJRefreshRuntimeHooks();
-            task_set_exception_ports(mach_task_self(),
-                EXC_MASK_BREAKPOINT,
-                PWJExceptionPort,
-                EXCEPTION_DEFAULT,
-                ARM_THREAD_STATE64);
-            PWJApplyBreakpointsToAllThreads();
+        PWJRefreshRuntimeHooks();
+        task_set_exception_ports(mach_task_self(),
+            EXC_MASK_BREAKPOINT,
+            PWJExceptionPort,
+            EXCEPTION_DEFAULT,
+            ARM_THREAD_STATE64);
+        PWJApplyBreakpointsToAllThreads();
 
-            unsigned lookupCount = __atomic_load_n(&PWJLookupTrapCount, __ATOMIC_RELAXED);
-            unsigned activeCount = __atomic_load_n(&PWJIsActiveTrapCount, __ATOMIC_RELAXED);
-            unsigned errorCount = __atomic_load_n(&PWJErrorBypassCount, __ATOMIC_RELAXED);
-            if (lookupCount != lastLookup || activeCount != lastActive || errorCount != lastError) {
-                NSLog(@"[PsychonautWikiJournalCrack] Traps handled: entitlementLookup=%u isActive=%u premiumErrorBypass=%u",
-                      lookupCount, activeCount, errorCount);
-                lastLookup = lookupCount;
-                lastActive = activeCount;
-                lastError = errorCount;
-            }
-
-            activeIterations++;
-            usleep(activeIterations < 40 ? 25000 : 100000);
-        } else {
-            usleep(1000);
+        unsigned lookupCount = __atomic_load_n(&PWJLookupTrapCount, __ATOMIC_RELAXED);
+        unsigned activeCount = __atomic_load_n(&PWJIsActiveTrapCount, __ATOMIC_RELAXED);
+        unsigned errorCount = __atomic_load_n(&PWJErrorBypassCount, __ATOMIC_RELAXED);
+        if (lookupCount != lastLookup || activeCount != lastActive || errorCount != lastError) {
+            NSLog(@"[PsychonautWikiJournalCrack] Traps handled: entitlementLookup=%u isActive=%u premiumErrorBypass=%u",
+                  lookupCount, activeCount, errorCount);
+            lastLookup = lookupCount;
+            lastActive = activeCount;
+            lastError = errorCount;
         }
+
+        activeIterations++;
+        usleep(activeIterations < 40 ? 25000 : 100000);
     }
     return NULL;
 }
@@ -655,6 +703,12 @@ __attribute__((constructor)) static void PsychonautWikiJournalCrackInitialize(vo
     id dummy = [[NSObject alloc] init];
     PWJStoreFakeEntitlement(dummy);
 
+    NSString *bundleId = [[NSBundle mainBundle] bundleIdentifier];
+    if (bundleId == nil || ![bundleId isEqualToString:PWJ_KNOWN_BUNDLE_ID]) {
+        NSLog(@"[PsychonautWikiJournalCrack] Warning: injected into %@ (expected %@)",
+              bundleId != nil ? bundleId : @"(unknown bundle)", PWJ_KNOWN_BUNDLE_ID);
+    }
+
     if (!PWJStartService()) {
         NSLog(@"[PsychonautWikiJournalCrack] Failed to start Mach exception service");
         return;
@@ -662,23 +716,20 @@ __attribute__((constructor)) static void PsychonautWikiJournalCrackInitialize(vo
 
     // In normal sideload/jailbreak launches Journal is image 0. In
     // LiveContainer the Journal binary is an additional dyld image loaded via
-    // dlopen, so scan every loaded image for the validated 18.2 signature.
-    const char *name = NULL;
-    uintptr_t base = PWJFindJournalBase(&name);
+    // dlopen, so scan every loaded image for the premium flow signature.
+    PWJScanAndActivate();
+    uintptr_t base = PWJLoadBase();
     if (base != 0) {
-        PWJActivateBase(base);
-        if (PWJLoadBase() == base) {
-            PWJRefreshRuntimeHooks();
-            // The current thread is the guest's loading/main thread in both
-            // normal launches and LiveContainer. Arm it before returning from
-            // the constructor; the watcher covers all other threads.
-            PWJApplyBreakpointsToCurrentThread();
-            task_set_exception_ports(mach_task_self(),
-                EXC_MASK_BREAKPOINT,
-                PWJExceptionPort,
-                EXCEPTION_DEFAULT,
-                ARM_THREAD_STATE64);
-        }
+        PWJRefreshRuntimeHooks();
+        // The current thread is the guest's loading/main thread in both
+        // normal launches and LiveContainer. Arm it before returning from
+        // the constructor; the watcher covers all other threads.
+        PWJApplyBreakpointsToCurrentThread();
+        task_set_exception_ports(mach_task_self(),
+            EXC_MASK_BREAKPOINT,
+            PWJExceptionPort,
+            EXCEPTION_DEFAULT,
+            ARM_THREAD_STATE64);
     }
 
     _dyld_register_func_for_add_image(PWJImageAddedCallback);
