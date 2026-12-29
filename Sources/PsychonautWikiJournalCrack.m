@@ -11,6 +11,7 @@
 #import <mach/exception_types.h>
 #import <objc/runtime.h>
 #import <objc/message.h>
+#import <dlfcn.h>
 #import <dispatch/dispatch.h>
 #import <pthread.h>
 #import <unistd.h>
@@ -61,7 +62,7 @@ typedef struct {
 #define PWJ_FIXED_REQUIRED_TEXT_SIZE (PWJ_FIXED_ERROR_RESULT_OFFSET + 4u)
 
 #define PWJ_KNOWN_BUNDLE_ID @"isaak.PsychonautWiki-Journal"
-#define PWJ_VERSION_STRING "1.2.2"
+#define PWJ_VERSION_STRING "1.2.3"
 
 #define PWJ_BREAKPOINT_LOOKUP 0
 #define PWJ_BREAKPOINT_IS_ACTIVE 1
@@ -470,14 +471,36 @@ static void PWJApplyBreakpointsToThreadUnlocked(thread_t thread) {
         newState.__bvr[index] = addresses[index];
         newState.__bcr[index] = PWJ_DEBUG_BREAKPOINT_CTRL;
     }
-    thread_set_state(thread, ARM_DEBUG_STATE64, (thread_state_t)&newState, ARM_DEBUG_STATE64_COUNT);
-
-    if (!__atomic_exchange_n(&PWJLoggedArming, true, __ATOMIC_ACQ_REL)) {
+    kern_return_t armResult = thread_set_state(thread, ARM_DEBUG_STATE64,
+        (thread_state_t)&newState, ARM_DEBUG_STATE64_COUNT);
+    if (armResult != KERN_SUCCESS) {
+        static volatile bool PWJLoggedArmFailure = false;
+        if (!__atomic_exchange_n(&PWJLoggedArmFailure, true, __ATOMIC_ACQ_REL)) {
+            PWJLog(@"[PsychonautWikiJournalCrack] FAILED to write debug registers on thread 0x%x: kern_return_t=%d "
+                   @"(hardware breakpoints are unavailable in this process)",
+                   thread, armResult);
+        }
+    } else if (!__atomic_exchange_n(&PWJLoggedArming, true, __ATOMIC_ACQ_REL)) {
         PWJLog(@"[PsychonautWikiJournalCrack] Breakpoints armed on thread 0x%x: lookup=0x%llx isActive=0x%llx errorCont=0x%llx",
               thread,
               (unsigned long long)addresses[PWJ_BREAKPOINT_LOOKUP],
               (unsigned long long)addresses[PWJ_BREAKPOINT_IS_ACTIVE],
               (unsigned long long)addresses[PWJ_BREAKPOINT_ERROR_CONTINUATION]);
+    }
+
+    // Belt and braces: also claim the per-thread breakpoint exception port so
+    // a task-level port reset by other code cannot strand the traps.
+    kern_return_t portResult = thread_set_exception_ports(thread,
+        EXC_MASK_BREAKPOINT,
+        PWJExceptionPort,
+        EXCEPTION_DEFAULT,
+        ARM_THREAD_STATE64);
+    if (portResult != KERN_SUCCESS) {
+        static volatile bool PWJLoggedThreadPortFailure = false;
+        if (!__atomic_exchange_n(&PWJLoggedThreadPortFailure, true, __ATOMIC_ACQ_REL)) {
+            PWJLog(@"[PsychonautWikiJournalCrack] Note: thread exception port not set on thread 0x%x: kern_return_t=%d",
+                   thread, portResult);
+        }
     }
 
     if (suspended) {
@@ -721,6 +744,11 @@ static void *PWJWatcherThread(void *argument) {
             lastLookup = lookupCount;
             lastActive = activeCount;
             lastError = errorCount;
+        } else if (lookupCount + activeCount + errorCount == 0 && activeIterations % 50 == 0) {
+            // Heartbeat while nothing has trapped yet, so "armed but not
+            // firing" is visible in the on-device log file.
+            PWJLog(@"[PsychonautWikiJournalCrack] Heartbeat: unlocked state active, waiting for traps (base=0x%lx, iterations=%u)",
+                  (unsigned long)base, activeIterations);
         }
 
         activeIterations++;
@@ -780,8 +808,11 @@ __attribute__((constructor)) static void PsychonautWikiJournalCrackInitialize(vo
     PWJStoreFakeEntitlement(dummy);
 
     NSString *bundleId = [[NSBundle mainBundle] bundleIdentifier];
-    PWJLog(@"[PsychonautWikiJournalCrack] v%s loaded (bundle %@)",
-          PWJ_VERSION_STRING, bundleId != nil ? bundleId : @"(unknown)");
+    Dl_info ownInfo;
+    const char *ownPath = (dladdr((void *)&PWJLog, &ownInfo) && ownInfo.dli_fname != NULL)
+        ? ownInfo.dli_fname : "(unknown)";
+    PWJLog(@"[PsychonautWikiJournalCrack] v%s loaded from %s (bundle %@)",
+          PWJ_VERSION_STRING, ownPath, bundleId != nil ? bundleId : @"(unknown)");
     if (bundleId == nil || ![bundleId isEqualToString:PWJ_KNOWN_BUNDLE_ID]) {
         PWJLog(@"[PsychonautWikiJournalCrack] Warning: injected into %@ (expected %@)",
               bundleId != nil ? bundleId : @"(unknown bundle)", PWJ_KNOWN_BUNDLE_ID);
