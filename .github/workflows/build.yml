@@ -12,14 +12,19 @@ on:
 permissions:
   contents: write
 
+# Build at most once per commit: pushing a tag supersedes the run for the
+# same commit on main instead of building and packaging everything twice.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+  group: ${{ github.workflow }}-${{ github.sha }}
+  cancel-in-progress: true
 
 jobs:
   build:
     name: Build and package
-    runs-on: macos-15-intel
+    # arm64 runners queue much faster than macos-15-intel and compile the
+    # arm64 iOS target natively.
+    runs-on: macos-15
+    timeout-minutes: 15
     steps:
       - name: Check out source
         uses: actions/checkout@v4
@@ -35,7 +40,6 @@ jobs:
 
       - name: Package debs and checksums
         run: |
-          chmod +x build.sh scripts/package-deb.sh
           BASE_VERSION=$(tr -d '[:space:]' < VERSION)
           if [[ "${GITHUB_REF_TYPE}" == "tag" && "${GITHUB_REF_NAME}" == v* ]]; then
             VERSION="${GITHUB_REF_NAME#v}"
