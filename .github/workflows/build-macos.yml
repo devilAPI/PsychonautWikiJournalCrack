@@ -1,0 +1,81 @@
+name: Build (macOS cross-check)
+
+# Best-effort builds with the official Apple toolchain. This is a separate
+# workflow on purpose: GitHub's hosted macOS pools are frequently saturated
+# ("not acquired by Runner of type hosted"), and keeping it apart means those
+# runner crunches can never mark the release build workflow as failed.
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.sha }}-${{ matrix.os }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build and package (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-26, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Build PsychonautWikiJournalCrack.dylib
+        run: ./build.sh build/PsychonautWikiJournalCrack.dylib
+
+      - name: Inspect artifact
+        run: |
+          file build/PsychonautWikiJournalCrack.dylib
+          otool -D build/PsychonautWikiJournalCrack.dylib
+          otool -L build/PsychonautWikiJournalCrack.dylib
+
+      - name: Package debs and checksums
+        run: |
+          BASE_VERSION=$(tr -d '[:space:]' < VERSION)
+          if [[ "${GITHUB_REF_TYPE}" == "tag" && "${GITHUB_REF_NAME}" == v* ]]; then
+            VERSION="${GITHUB_REF_NAME#v}"
+          else
+            VERSION="${BASE_VERSION}~git${GITHUB_SHA::7}"
+          fi
+          ./scripts/package-deb.sh build/PsychonautWikiJournalCrack.dylib dist "$VERSION"
+          cd dist
+          if command -v sha256sum >/dev/null 2>&1; then
+            sha256sum *.deb *.dylib > SHA256SUMS
+          else
+            shasum -a 256 *.deb *.dylib > SHA256SUMS
+          fi
+
+      - name: Upload packaged artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: PsychonautWikiJournalCrack-${{ matrix.os }}-${{ github.sha }}
+          path: dist/*
+          if-no-files-found: error
+
+      - name: Publish release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" dist/* --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" dist/* \
+              --title "PsychonautWikiJournalCrack $GITHUB_REF_NAME" \
+              --generate-notes || \
+              gh release upload "$GITHUB_REF_NAME" dist/* --clobber
+          fi
