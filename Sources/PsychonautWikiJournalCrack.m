@@ -16,6 +16,7 @@
 #import <unistd.h>
 #import <stdint.h>
 #import <stdbool.h>
+#import <stdarg.h>
 #import <stddef.h>
 #import <stdlib.h>
 #import <string.h>
@@ -60,7 +61,7 @@ typedef struct {
 #define PWJ_FIXED_REQUIRED_TEXT_SIZE (PWJ_FIXED_ERROR_RESULT_OFFSET + 4u)
 
 #define PWJ_KNOWN_BUNDLE_ID @"isaak.PsychonautWiki-Journal"
-#define PWJ_VERSION_STRING "1.2.1"
+#define PWJ_VERSION_STRING "1.2.2"
 
 #define PWJ_BREAKPOINT_LOOKUP 0
 #define PWJ_BREAKPOINT_IS_ACTIVE 1
@@ -84,6 +85,48 @@ static volatile unsigned int PWJErrorBypassCount = 0;
 
 static pthread_mutex_t PWJHookMutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t PWJBreakpointMutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t PWJLogMutex = PTHREAD_MUTEX_INITIALIZER;
+
+// Logs to the unified log AND appends to PsychonautWikiJournalCrack.log in
+// the app's Documents and tmp directories, so failures can be diagnosed
+// without Console on a computer.
+static void PWJLog(NSString *format, ...) NS_FORMAT_FUNCTION(1, 2);
+static void PWJLog(NSString *format, ...) {
+    va_list arguments;
+    va_start(arguments, format);
+    NSString *message = [[NSString alloc] initWithFormat:format arguments:arguments];
+    va_end(arguments);
+
+    NSLog(@"%@", message);
+
+    pthread_mutex_lock(&PWJLogMutex);
+    @try {
+        NSString *line = [NSString stringWithFormat:@"[%@] %@\n",
+                          [NSDate date], message];
+        NSMutableArray<NSString *> *directories = [NSMutableArray array];
+        NSString *documents = [NSSearchPathForDirectoriesInDomains(NSDocumentDirectory,
+            NSUserDomainMask, YES) firstObject];
+        if (documents != nil) {
+            [directories addObject:documents];
+        }
+        NSString *temporary = NSTemporaryDirectory();
+        if (temporary != nil) {
+            [directories addObject:temporary];
+        }
+        for (NSString *directory in directories) {
+            NSString *path = [directory stringByAppendingPathComponent:
+                              @"PsychonautWikiJournalCrack.log"];
+            FILE *file = fopen(path.fileSystemRepresentation, "a");
+            if (file != NULL) {
+                fputs(line.UTF8String, file);
+                fclose(file);
+            }
+        }
+    } @catch (NSException *exception) {
+        // Logging must never take the unlock down.
+    }
+    pthread_mutex_unlock(&PWJLogMutex);
+}
 
 static uintptr_t PWJLoadBase(void) {
     return __atomic_load_n(&PWJMainBase, __ATOMIC_ACQUIRE);
@@ -234,7 +277,7 @@ static void PWJInstallObjCFallbackHooksLocked(void) {
     if (installedNow && !__atomic_exchange_n(&PWJLoggedObjCHooks, true, __ATOMIC_ACQ_REL)) {
         id fake = PWJLoadFakeEntitlement();
         const char *fakeClass = fake != nil ? class_getName(object_getClass(fake)) : "nil";
-        NSLog(@"[PsychonautWikiJournalCrack] Installed Objective-C fallback hooks (fake entitlement: %s)",
+        PWJLog(@"[PsychonautWikiJournalCrack] Installed Objective-C fallback hooks (fake entitlement: %s)",
               fakeClass);
     }
 }
@@ -430,7 +473,7 @@ static void PWJApplyBreakpointsToThreadUnlocked(thread_t thread) {
     thread_set_state(thread, ARM_DEBUG_STATE64, (thread_state_t)&newState, ARM_DEBUG_STATE64_COUNT);
 
     if (!__atomic_exchange_n(&PWJLoggedArming, true, __ATOMIC_ACQ_REL)) {
-        NSLog(@"[PsychonautWikiJournalCrack] Breakpoints armed on thread 0x%x: lookup=0x%llx isActive=0x%llx errorCont=0x%llx",
+        PWJLog(@"[PsychonautWikiJournalCrack] Breakpoints armed on thread 0x%x: lookup=0x%llx isActive=0x%llx errorCont=0x%llx",
               thread,
               (unsigned long long)addresses[PWJ_BREAKPOINT_LOOKUP],
               (unsigned long long)addresses[PWJ_BREAKPOINT_IS_ACTIVE],
@@ -548,6 +591,16 @@ static const char *PWJLocateSites(uintptr_t base, PWJPremiumSites *outSites) {
     return NULL;
 }
 
+static const char *PWJImageNameForBase(uintptr_t base) {
+    uint32_t imageCount = _dyld_image_count();
+    for (uint32_t index = 0; index < imageCount; index++) {
+        if ((uintptr_t)_dyld_get_image_header(index) == base) {
+            return _dyld_get_image_name(index);
+        }
+    }
+    return NULL;
+}
+
 static void PWJTryActivate(uintptr_t base) {
     if (base == 0 || !PWJIsExecutableImage(base)) {
         return;
@@ -578,10 +631,11 @@ static void PWJTryActivate(uintptr_t base) {
         EXCEPTION_DEFAULT,
         ARM_THREAD_STATE64);
 
-    NSLog(@"[PsychonautWikiJournalCrack] Premium flow located via %s at base 0x%lx: "
+    PWJLog(@"[PsychonautWikiJournalCrack] Premium flow located via %s at base 0x%lx (%s): "
           @"lookup=+0x%llx isActive=+0x%llx errorCont=+0x%llx successCont=+0x%llx "
           @"hasPremium=%u doesNotHave=%u error=%u",
           how, (unsigned long)base,
+          PWJImageNameForBase(base) != NULL ? PWJImageNameForBase(base) : "unknown image",
           (unsigned long long)sites.lookupOffset,
           (unsigned long long)sites.isActiveOffset,
           (unsigned long long)sites.errorContOffset,
@@ -606,7 +660,7 @@ static void PWJScanAndActivate(void) {
         }
         if (firstPass) {
             const char *name = _dyld_get_image_name(index);
-            NSLog(@"[PsychonautWikiJournalCrack] Scanned executable image %u (%s): no premium flow",
+            PWJLog(@"[PsychonautWikiJournalCrack] Scanned executable image %u (%s): no premium flow",
                   index, name != NULL ? name : "unknown");
         }
     }
@@ -642,7 +696,7 @@ static void *PWJWatcherThread(void *argument) {
                 missingScans++;
                 if (missingScans == 5000 &&
                     !__atomic_exchange_n(&PWJLoggedMissingJournal, true, __ATOMIC_ACQ_REL)) {
-                    NSLog(@"[PsychonautWikiJournalCrack] No app with the premium flow signature found after %u scans (%u dyld images loaded)",
+                    PWJLog(@"[PsychonautWikiJournalCrack] No app with the premium flow signature found after %u scans (%u dyld images loaded)",
                           missingScans, _dyld_image_count());
                 }
                 usleep(1000);
@@ -662,7 +716,7 @@ static void *PWJWatcherThread(void *argument) {
         unsigned activeCount = __atomic_load_n(&PWJIsActiveTrapCount, __ATOMIC_RELAXED);
         unsigned errorCount = __atomic_load_n(&PWJErrorBypassCount, __ATOMIC_RELAXED);
         if (lookupCount != lastLookup || activeCount != lastActive || errorCount != lastError) {
-            NSLog(@"[PsychonautWikiJournalCrack] Traps handled: entitlementLookup=%u isActive=%u premiumErrorBypass=%u",
+            PWJLog(@"[PsychonautWikiJournalCrack] Traps handled: entitlementLookup=%u isActive=%u premiumErrorBypass=%u",
                   lookupCount, activeCount, errorCount);
             lastLookup = lookupCount;
             lastActive = activeCount;
@@ -707,7 +761,7 @@ static bool PWJStartService(void) {
         // The handler thread is already running and reads PWJExceptionPort on
         // every mach_msg, so the port must stay valid. Keep the service up:
         // the constructor scan and the add-image callback still arm threads.
-        NSLog(@"[PsychonautWikiJournalCrack] Failed to start watcher thread");
+        PWJLog(@"[PsychonautWikiJournalCrack] Failed to start watcher thread");
         return false;
     }
     pthread_attr_destroy(&attributes);
@@ -726,15 +780,15 @@ __attribute__((constructor)) static void PsychonautWikiJournalCrackInitialize(vo
     PWJStoreFakeEntitlement(dummy);
 
     NSString *bundleId = [[NSBundle mainBundle] bundleIdentifier];
-    NSLog(@"[PsychonautWikiJournalCrack] v%s loaded (bundle %@)",
+    PWJLog(@"[PsychonautWikiJournalCrack] v%s loaded (bundle %@)",
           PWJ_VERSION_STRING, bundleId != nil ? bundleId : @"(unknown)");
     if (bundleId == nil || ![bundleId isEqualToString:PWJ_KNOWN_BUNDLE_ID]) {
-        NSLog(@"[PsychonautWikiJournalCrack] Warning: injected into %@ (expected %@)",
+        PWJLog(@"[PsychonautWikiJournalCrack] Warning: injected into %@ (expected %@)",
               bundleId != nil ? bundleId : @"(unknown bundle)", PWJ_KNOWN_BUNDLE_ID);
     }
 
     if (!PWJStartService()) {
-        NSLog(@"[PsychonautWikiJournalCrack] Failed to start Mach exception service");
+        PWJLog(@"[PsychonautWikiJournalCrack] Failed to start Mach exception service");
         return;
     }
 
