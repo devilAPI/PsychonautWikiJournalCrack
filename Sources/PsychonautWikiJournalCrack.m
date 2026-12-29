@@ -60,6 +60,7 @@ typedef struct {
 #define PWJ_FIXED_REQUIRED_TEXT_SIZE (PWJ_FIXED_ERROR_RESULT_OFFSET + 4u)
 
 #define PWJ_KNOWN_BUNDLE_ID @"isaak.PsychonautWiki-Journal"
+#define PWJ_VERSION_STRING "1.2.1"
 
 #define PWJ_BREAKPOINT_LOOKUP 0
 #define PWJ_BREAKPOINT_IS_ACTIVE 1
@@ -75,6 +76,8 @@ static volatile bool PWJServiceStarted = false;
 
 static volatile bool PWJLoggedObjCHooks = false;
 static volatile bool PWJLoggedMissingJournal = false;
+static volatile bool PWJLoggedFirstScan = false;
+static volatile bool PWJLoggedArming = false;
 static volatile unsigned int PWJLookupTrapCount = 0;
 static volatile unsigned int PWJIsActiveTrapCount = 0;
 static volatile unsigned int PWJErrorBypassCount = 0;
@@ -426,6 +429,14 @@ static void PWJApplyBreakpointsToThreadUnlocked(thread_t thread) {
     }
     thread_set_state(thread, ARM_DEBUG_STATE64, (thread_state_t)&newState, ARM_DEBUG_STATE64_COUNT);
 
+    if (!__atomic_exchange_n(&PWJLoggedArming, true, __ATOMIC_ACQ_REL)) {
+        NSLog(@"[PsychonautWikiJournalCrack] Breakpoints armed on thread 0x%x: lookup=0x%llx isActive=0x%llx errorCont=0x%llx",
+              thread,
+              (unsigned long long)addresses[PWJ_BREAKPOINT_LOOKUP],
+              (unsigned long long)addresses[PWJ_BREAKPOINT_IS_ACTIVE],
+              (unsigned long long)addresses[PWJ_BREAKPOINT_ERROR_CONTINUATION]);
+    }
+
     if (suspended) {
         thread_resume(thread);
     }
@@ -523,14 +534,16 @@ static bool PWJIsExecutableImage(uintptr_t base) {
     return header->filetype == MH_EXECUTE;
 }
 
-// Locates the premium flow in an image: signature scan first, fixed 18.2
-// offsets as fallback. Returns the method used, or NULL when unsupported.
+// Locates the premium flow in an image. The opcode-validated fixed offsets
+// are the proven path for the tested 18.2 release and are tried first so the
+// known-good behavior never depends on the scanner; the signature scan
+// covers other and future app versions.
 static const char *PWJLocateSites(uintptr_t base, PWJPremiumSites *outSites) {
-    if (PWJScanImageForPremiumFlow(base, outSites)) {
-        return "signature";
-    }
     if (PWJValidateFixedOffsets(base, outSites)) {
         return "fixed 18.2 offsets";
+    }
+    if (PWJScanImageForPremiumFlow(base, outSites)) {
+        return "signature";
     }
     return NULL;
 }
@@ -546,15 +559,18 @@ static void PWJTryActivate(uintptr_t base) {
         return;
     }
 
-    // Publish sites before the base; readers acquire the base first.
-    PWJSites = sites;
-    __atomic_store_n(&PWJSitesValid, true, __ATOMIC_RELEASE);
-
+    // Reserve the base first: losing the CAS means another image (or thread)
+    // already activated, and this image's sites must never be published.
     uintptr_t expected = 0;
     if (!__atomic_compare_exchange_n(&PWJMainBase, &expected, base, false,
                                      __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
         return;
     }
+
+    // Publish sites only after winning the base; readers gate on
+    // PWJSitesValid (acquire) after loading the base.
+    PWJSites = sites;
+    __atomic_store_n(&PWJSitesValid, true, __ATOMIC_RELEASE);
 
     task_set_exception_ports(mach_task_self(),
         EXC_MASK_BREAKPOINT,
@@ -578,6 +594,7 @@ static void PWJTryActivate(uintptr_t base) {
 // via dlopen, so no assumption about the image index is made.
 static void PWJScanAndActivate(void) {
     uint32_t imageCount = _dyld_image_count();
+    bool firstPass = !__atomic_exchange_n(&PWJLoggedFirstScan, true, __ATOMIC_ACQ_REL);
     for (uint32_t index = 0; index < imageCount; index++) {
         uintptr_t base = (uintptr_t)_dyld_get_image_header(index);
         if (!PWJIsExecutableImage(base)) {
@@ -586,6 +603,11 @@ static void PWJScanAndActivate(void) {
         PWJTryActivate(base);
         if (PWJLoadBase() != 0) {
             return;
+        }
+        if (firstPass) {
+            const char *name = _dyld_get_image_name(index);
+            NSLog(@"[PsychonautWikiJournalCrack] Scanned executable image %u (%s): no premium flow",
+                  index, name != NULL ? name : "unknown");
         }
     }
 }
@@ -704,6 +726,8 @@ __attribute__((constructor)) static void PsychonautWikiJournalCrackInitialize(vo
     PWJStoreFakeEntitlement(dummy);
 
     NSString *bundleId = [[NSBundle mainBundle] bundleIdentifier];
+    NSLog(@"[PsychonautWikiJournalCrack] v%s loaded (bundle %@)",
+          PWJ_VERSION_STRING, bundleId != nil ? bundleId : @"(unknown)");
     if (bundleId == nil || ![bundleId isEqualToString:PWJ_KNOWN_BUNDLE_ID]) {
         NSLog(@"[PsychonautWikiJournalCrack] Warning: injected into %@ (expected %@)",
               bundleId != nil ? bundleId : @"(unknown bundle)", PWJ_KNOWN_BUNDLE_ID);

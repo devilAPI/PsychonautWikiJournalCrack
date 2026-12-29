@@ -30,10 +30,14 @@ jobs:
       - name: Check out source
         uses: actions/checkout@v4
 
-      - name: Install ld64.lld
+      - name: Install ld64.lld and ldid
         run: |
           sudo apt-get update
           sudo apt-get install -y lld
+          curl -fsSL -o /usr/local/bin/ldid \
+            https://github.com/ProcursusTeam/ldid/releases/latest/download/ldid_linux_x86_64
+          chmod +x /usr/local/bin/ldid
+          ldid -V
 
       - name: Restore iPhoneOS SDK
         id: sdk-cache
