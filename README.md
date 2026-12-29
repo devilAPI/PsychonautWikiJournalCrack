@@ -96,6 +96,16 @@ clang -x c -O2 tools/host_scan.c Sources/PWJScanner.m -I Sources \
 ./host_scan SomeOtherAppOrDylib
 ```
 
+### Toolchains
+
+- **Linux (what CI uses primarily):** `clang`, `ld64.lld` (from the `lld` package), and an iPhoneOS SDK — e.g. `iPhoneOS16.5.sdk` from [theos/sdks](https://github.com/theos/sdks). No `ldid` needed: `ld64.lld` embeds an ad-hoc code signature for arm64 by default (`-adhoc_codesign`).
+
+  ```sh
+  IOS_SDK=/path/to/iPhoneOS16.5.sdk IOS_SDK_VERSION=16.5 ./build.sh
+  ```
+
+- **macOS:** Xcode (any recent version); signs with `codesign`, or `ldid` if available.
+
 ## Inject into the IPA
 
 1. Import the PsychonautWiki Journal IPA into a signing tool such as Feather/ESign or Sideloadly.

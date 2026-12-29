@@ -12,26 +12,118 @@ on:
 permissions:
   contents: write
 
-# Build at most once per commit per runner pool: pushing a tag supersedes the
-# runs for the same commit on main instead of double-building. The two matrix
-# legs of one run are unaffected (concurrency applies per run).
+# Build at most once per commit: pushing a tag supersedes the runs for the
+# same commit on main instead of double-building.
 concurrency:
   group: ${{ github.workflow }}-${{ github.sha }}
   cancel-in-progress: true
 
 jobs:
-  build:
+  # Primary build. Linux runners are reliably available, and ld64.lld links
+  # the arm64 dylib against a theos iPhoneOS SDK with an ad-hoc code
+  # signature, so no Apple toolchain is required.
+  build-linux:
+    name: Build and package (ubuntu)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Install ld64.lld
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y lld
+
+      - name: Restore iPhoneOS SDK
+        id: sdk-cache
+        uses: actions/cache@v4
+        with:
+          path: theos-sdks/iPhoneOS16.5.sdk
+          key: theos-sdks-iPhoneOS16.5.sdk
+
+      - name: Download iPhoneOS SDK if not cached
+        if: steps.sdk-cache.outputs.cache-hit != 'true'
+        run: |
+          git clone --depth 1 --filter=blob:none --sparse https://github.com/theos/sdks theos-sdks
+          cd theos-sdks
+          git sparse-checkout set iPhoneOS16.5.sdk
+
+      - name: Build PsychonautWikiJournalCrack.dylib
+        run: |
+          IOS_SDK="$PWD/theos-sdks/iPhoneOS16.5.sdk" IOS_SDK_VERSION=16.5 ./build.sh build/PsychonautWikiJournalCrack.dylib
+
+      - name: Inspect artifact
+        run: |
+          file build/PsychonautWikiJournalCrack.dylib
+          otool -D build/PsychonautWikiJournalCrack.dylib 2>/dev/null || true
+          python3 - <<'PY'
+          import struct
+
+          d = open('build/PsychonautWikiJournalCrack.dylib', 'rb').read()
+          ncmds, = struct.unpack_from('<I', d, 16)
+          off = 32
+          load_dylibs = []
+          has_signature = False
+          for _ in range(ncmds):
+              cmd, size = struct.unpack_from('<II', d, off)
+              if cmd == 0x1d:
+                  has_signature = True
+              if cmd in (0xc, 0xd):
+                  name_off, = struct.unpack_from('<I', d, off + 8)
+                  load_dylibs.append(d[off + name_off:off + size].split(b'\0')[0].decode())
+              off += size
+          assert has_signature, 'missing ad-hoc code signature'
+          for expected in ('/usr/lib/libSystem.B.dylib',
+                           '/System/Library/Frameworks/Foundation.framework/Foundation',
+                           '/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation'):
+              assert expected in load_dylibs, 'missing link to ' + expected
+          print('ad-hoc code signature present; links:', ', '.join(load_dylibs))
+          PY
+
+      - name: Package debs and checksums
+        run: |
+          BASE_VERSION=$(tr -d '[:space:]' < VERSION)
+          if [[ "${GITHUB_REF_TYPE}" == "tag" && "${GITHUB_REF_NAME}" == v* ]]; then
+            VERSION="${GITHUB_REF_NAME#v}"
+          else
+            VERSION="${BASE_VERSION}~git${GITHUB_SHA::7}"
+          fi
+          ./scripts/package-deb.sh build/PsychonautWikiJournalCrack.dylib dist "$VERSION"
+          cd dist
+          sha256sum *.deb *.dylib > SHA256SUMS
+
+      - name: Upload packaged artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: PsychonautWikiJournalCrack-linux-${{ github.sha }}
+          path: dist/*
+          if-no-files-found: error
+
+      - name: Publish release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" dist/* --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" dist/* \
+              --title "PsychonautWikiJournalCrack $GITHUB_REF_NAME" \
+              --generate-notes || \
+              gh release upload "$GITHUB_REF_NAME" dist/* --clobber
+          fi
+
+  # Best-effort builds with the official Apple toolchain for cross-checking.
+  # Capacity crunches on GitHub's hosted macOS pools must not fail the run.
+  build-macos:
     name: Build and package (${{ matrix.os }})
-    # Race the current-generation arm64 pools: whichever has capacity picks
-    # the job up immediately, hedging against queue crunches on either pool.
-    # (macos-15-intel is being replaced by macos-26-intel and is the most
-    # congested pool, so it is not used.) Both legs produce the same arm64
-    # dylib and publish idempotently.
     strategy:
       fail-fast: false
       matrix:
         os: [macos-26, macos-15]
     runs-on: ${{ matrix.os }}
+    continue-on-error: true
     timeout-minutes: 60
     steps:
       - name: Check out source
@@ -77,8 +169,6 @@ jobs:
           if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
             gh release upload "$GITHUB_REF_NAME" dist/* --clobber
           else
-            # If the other matrix leg created the release first, fall back to
-            # uploading the (identical) artifacts.
             gh release create "$GITHUB_REF_NAME" dist/* \
               --title "PsychonautWikiJournalCrack $GITHUB_REF_NAME" \
               --generate-notes || \

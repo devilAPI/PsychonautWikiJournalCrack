@@ -53,6 +53,7 @@ else
     -framework Foundation \
     -framework CoreFoundation \
     -lobjc \
+    -adhoc_codesign \
     -o "$OUTPUT" $OBJECTS
 
   rm -rf "$WORK"
@@ -68,9 +69,15 @@ elif command -v ldid >/dev/null 2>&1; then
 elif [ "$(uname -s)" = "Darwin" ] && command -v codesign >/dev/null 2>&1; then
   SIGNER=codesign
   SIGNER_KIND=codesign
-else
+elif [ "$(uname -s)" = "Darwin" ]; then
   echo "No signing tool found. Install ldid or set LDID=/path/to/ldid." >&2
   exit 1
+else
+  # On Linux the linker (-adhoc_codesign, the default for arm64) already
+  # embedded an ad-hoc code signature, so no external signer is required.
+  echo "Note: no ldid found; relying on the linker's ad-hoc code signature." >&2
+  echo "Built $OUTPUT"
+  exit 0
 fi
 
 case "$SIGNER_KIND" in
