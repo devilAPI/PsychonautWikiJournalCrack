@@ -44,14 +44,25 @@ Requirements enforced before arming: the image must be an arm64 app executable (
 ### Fallbacks
 
 - The RevenueCat Objective-C methods (`isActive`, `isActiveInCurrentEnvironment`, `isActiveInAnyEnvironment`, `identifier`, `objectForKeyedSubscript:`, `activeSubscriptions`, `allPurchasedProductIdentifiers`, …) are swizzled as a second layer.
-- A re-arming watcher thread plus `_dyld_register_func_for_add_image` handle LiveContainer (guest app loaded via `dlopen`) and late image loading.
+- A re-arming watcher thread plus `_dyld_register_func_for_add_image` handle late image loading.
+
+### Finding the guest binary
+
+LiveContainer does not always expose the guest app in the dyld image list (newer versions re-sign/patch the guest binary and map it themselves), so the dylib uses three discovery paths, in order:
+
+1. **Image-list scan** — every dyld image is checked against the opcode-validated 18.2 offsets, then the signature scanner (both `MH_EXECUTE` and `MH_DYLIB` images are accepted; LiveContainer's re-signed guests may present as either).
+2. **ObjC metadata recovery** — the RevenueCat classes register globally no matter how the guest is mapped. The dylib reads their method IMPs (following linker veneers to the real functions), queries the VM region containing an IMP with `vm_region_64` — the region starts at that image's Mach-O header — and validates the flow there. This involves no memory walking and cannot fault.
+3. If a Mach-O image is found but its flow does not match, the log records the actual vs expected opcodes so an unsupported app build is immediately visible.
 
 ### Diagnostics
 
-The dylib logs to the unified log under the prefix `[PsychonautWikiJournalCrack]`:
+The dylib logs to the unified log **and** to `PsychonautWikiJournalCrack.log` in the app's Documents and tmp directories (retrievable from the Files app in LiveContainer), under the prefix `[PsychonautWikiJournalCrack]`:
 
-- `Premium flow located via signature at base 0x… : lookup=+0x… isActive=+0x… errorCont=+0x… … hasPremium=… doesNotHave=… error=…` — the flow was found (offsets are printed, so a future app version can be diagnosed from logs alone).
+- `v<version> loaded from <path>` — the dylib actually loaded (and which file was loaded).
+- `Premium flow located via fixed 18.2 offsets / signature at base 0x…` — the flow was found; offsets and enum values are printed.
+- `Guest base recovered from RevenueCat ObjC metadata (image not in dyld list)` — LiveContainer mapped the guest outside the image list and the ObjC recovery found it.
 - `Installed Objective-C fallback hooks (fake entitlement: …)` — RevenueCat classes were found and swizzled.
+- `Breakpoints armed on thread 0x…` / `FAILED to write debug registers …` — hardware breakpoint arming.
 - `Traps handled: entitlementLookup=N isActive=N premiumErrorBypass=N` — hardware breakpoints actually fired.
 - `No app with the premium flow signature found after 5000 scans` — the injected app does not contain the flow (wrong app or an app update that changed the structure).
 
