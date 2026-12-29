@@ -37,7 +37,7 @@ jobs:
           curl -fsSL -o /usr/local/bin/ldid \
             https://github.com/ProcursusTeam/ldid/releases/latest/download/ldid_linux_x86_64
           chmod +x /usr/local/bin/ldid
-          ldid -V
+          ldid 2>&1 | head -1
 
       - name: Restore iPhoneOS SDK
         id: sdk-cache
