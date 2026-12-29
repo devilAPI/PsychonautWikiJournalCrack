@@ -62,7 +62,7 @@ typedef struct {
 #define PWJ_FIXED_REQUIRED_TEXT_SIZE (PWJ_FIXED_ERROR_RESULT_OFFSET + 4u)
 
 #define PWJ_KNOWN_BUNDLE_ID @"isaak.PsychonautWiki-Journal"
-#define PWJ_VERSION_STRING "1.3.1"
+#define PWJ_VERSION_STRING "1.4.0"
 
 #define PWJ_BREAKPOINT_LOOKUP 0
 #define PWJ_BREAKPOINT_IS_ACTIVE 1
@@ -303,10 +303,130 @@ static void PWJEnsureFakeEntitlementClassLocked(void) {
     }
 }
 
+// --- Re-signed-app document picker fix ---
+//
+// Apps re-signed with a different identity (Feather/ESign/Sideloadly) can
+// silently lose working document-picker access: tapping a file does nothing,
+// because the picker's host validation and security-scoped access are tied to
+// the original signing identity. This mirrors the standard workaround made
+// popular by LiveContainer's DocumentPicker hooks:
+//
+//   1. Present pickers in copy mode (asCopy:YES) so the system copies the
+//      picked file into the app's own container — no security scope needed.
+//   2. Report startAccessingSecurityScopedResource as succeeding (the
+//      original still runs first), which app code usually requires.
+//   3. Make the picker's host configuration claim the app's own bundle
+//      identifier instead of the re-signed application-identifier.
+
+static IMP PWJOrigPickerInitContentTypesAsCopy = NULL;
+static IMP PWJOrigPickerInitDocumentTypesInMode = NULL;
+static IMP PWJOrigStartAccessingSecurityScoped = NULL;
+static IMP PWJOrigSetHostIdentifier = NULL;
+
+static id PWJPickerInitForOpeningContentTypesAsCopy(id self, SEL command, NSArray *contentTypes, BOOL asCopy) {
+    if (PWJOrigPickerInitContentTypesAsCopy == NULL) {
+        return nil;
+    }
+    (void)asCopy; // force copy mode so the picked file lands in our sandbox
+    return ((id (*)(id, SEL, NSArray *, BOOL))PWJOrigPickerInitContentTypesAsCopy)(self, command, contentTypes, YES);
+}
+
+static id PWJPickerInitWithDocumentTypesInMode(id self, SEL command, NSArray *documentTypes, NSUInteger mode) {
+    (void)command;
+    (void)mode;
+    // Forward to the UTType-based initializer through its swizzled version,
+    // which forces copy mode.
+    return ((id (*)(id, SEL, NSArray *, BOOL))objc_msgSend)(
+        self, sel_registerName("initForOpeningContentTypes:asCopy:"), documentTypes, YES);
+}
+
+static BOOL PWJStartAccessingSecurityScopedResourceHook(id self, SEL command) {
+    if (PWJOrigStartAccessingSecurityScoped != NULL) {
+        ((BOOL (*)(id, SEL))PWJOrigStartAccessingSecurityScoped)(self, command);
+    }
+    // The original may legitimately return NO for copied files, but the
+    // calling app treats NO as "Permission Denied" and skips the import, so
+    // always report success. The file itself is readable either way.
+    return YES;
+}
+
+static void PWJSetHostIdentifierHook(id self, SEL command, NSString *identifier) {
+    NSString *replacement = [[NSBundle mainBundle] bundleIdentifier] ?: identifier;
+    if (PWJOrigSetHostIdentifier != NULL) {
+        ((void (*)(id, SEL, NSString *))PWJOrigSetHostIdentifier)(self, command, replacement);
+    }
+}
+
+static void PWJInstallDocumentPickerFixLocked(void) {
+    static bool PWJLoggedPickerFix = false;
+    static bool PWJLoggedHostIdentifierFix = false;
+    bool installedNow = false;
+
+    Class pickerClass = objc_getClass("UIDocumentPickerViewController");
+    if (pickerClass != Nil) {
+        if (PWJOrigPickerInitContentTypesAsCopy == NULL) {
+            Method method = class_getInstanceMethod(pickerClass,
+                sel_registerName("initForOpeningContentTypes:asCopy:"));
+            if (method != NULL) {
+                PWJOrigPickerInitContentTypesAsCopy = method_getImplementation(method);
+                method_setImplementation(method, (IMP)PWJPickerInitForOpeningContentTypesAsCopy);
+                installedNow = true;
+            }
+        }
+        if (PWJOrigPickerInitDocumentTypesInMode == NULL) {
+            Method method = class_getInstanceMethod(pickerClass,
+                sel_registerName("initWithDocumentTypes:inMode:"));
+            if (method != NULL) {
+                PWJOrigPickerInitDocumentTypesInMode = method_getImplementation(method);
+                method_setImplementation(method, (IMP)PWJPickerInitWithDocumentTypesInMode);
+                installedNow = true;
+            }
+        }
+    }
+
+    Class urlClass = objc_getClass("NSURL");
+    if (urlClass != Nil && PWJOrigStartAccessingSecurityScoped == NULL) {
+        Method method = class_getInstanceMethod(urlClass,
+            sel_registerName("startAccessingSecurityScopedResource"));
+        if (method != NULL) {
+            PWJOrigStartAccessingSecurityScoped = method_getImplementation(method);
+            method_setImplementation(method, (IMP)PWJStartAccessingSecurityScopedResourceHook);
+            installedNow = true;
+        }
+    }
+
+    if (installedNow && !PWJLoggedPickerFix) {
+        PWJLoggedPickerFix = true;
+        PWJLog(@"[PsychonautWikiJournalCrack] Document picker compatibility fix installed (copy mode + security-scoped access always granted)");
+    }
+
+    // DOCConfiguration lives in a private framework that may not be loaded
+    // until a picker is first presented; load it explicitly and let the
+    // watcher retry if it is still unavailable.
+    Class docConfigClass = objc_getClass("DOCConfiguration");
+    if (docConfigClass == Nil) {
+        dlopen("/System/Library/PrivateFrameworks/DocumentManager.framework/DocumentManager", RTLD_LAZY);
+        docConfigClass = objc_getClass("DOCConfiguration");
+    }
+    if (docConfigClass != Nil && PWJOrigSetHostIdentifier == NULL) {
+        Method method = class_getInstanceMethod(docConfigClass,
+            sel_registerName("setHostIdentifier:"));
+        if (method != NULL) {
+            PWJOrigSetHostIdentifier = method_getImplementation(method);
+            method_setImplementation(method, (IMP)PWJSetHostIdentifierHook);
+            if (!PWJLoggedHostIdentifierFix) {
+                PWJLoggedHostIdentifierFix = true;
+                PWJLog(@"[PsychonautWikiJournalCrack] Picker host identifier fix installed");
+            }
+        }
+    }
+}
+
 static void PWJRefreshRuntimeHooks(void) {
     pthread_mutex_lock(&PWJHookMutex);
     PWJEnsureFakeEntitlementClassLocked();
     PWJInstallObjCFallbackHooksLocked();
+    PWJInstallDocumentPickerFixLocked();
     pthread_mutex_unlock(&PWJHookMutex);
 }
 
